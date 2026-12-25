@@ -1,0 +1,9 @@
+{
+  "protocolVersion": "1.1",
+  "state": "IDLE",
+  "correlation": "",
+  "requestor": "",
+  "lockedBy": "none",
+  "revision": 0,
+  "updatedAt": "${INITIALIZED_AT_UTC}"
+}
