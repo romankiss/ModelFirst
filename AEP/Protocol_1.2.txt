@@ -1,0 +1,384 @@
+AEP — METADATA-DRIVEN ARTIFACT EXCHANGE PATTERN
+Protocol document: Protocol_1.2.txt
+Document revision: 1.2.2
+Wire protocolVersion: 1.1
+Status: contract specification; implementation conformance must be verified separately
+
+1. PURPOSE, SCOPE AND AUTHORITY
+AEP is a metadata-driven distributed state machine governing the exchange of artifacts between participants through a shared resource.
+
+This document specifies the single-slot, point-to-point, half-duplex AEP profile: one request/response exchange at a time. Either participant may initiate when the slot is IDLE. Multipoint, FAN-OUT, FAN-IN and pools of slots require separate profiles; they are not implied by this specification.
+
+The AEP core defines the coordination metadata, ownership, transitions, acknowledgement, cancellation and consistency rules. Section 11 binds those rules to Azure Blob Storage. An application role is a separate document defining application-layer behavior, conceptually OSI Layer 7: payload meaning, authorized actions, execution, artifact formats, evaluation, task completion and repetition. This architectural separation does not claim AEP is an OSI-standard protocol.
+
+The protocol MUST NOT select a test, prescribe a device command, name a particular application, or assume an artifact is executable. Receiving data is not authorization to execute it. Participants MUST have explicit local authorization and compatible roles before admitting work. A role cannot weaken AEP consistency or truthful-acknowledgement rules.
+
+MUST, MUST NOT and SHOULD express requirements of this specification. Deployment configuration supplies participant identities, intended peer, coordination resource location, transport credentials, protocol document and application role locations. None is hardcoded into AEP.
+
+2. TERMS AND OWNERSHIP
+Participant: an identified agent or tool implementing this profile.
+Requestor: the participant initiating the current exchange.
+Responder: the configured peer that accepts the request.
+Shared coordination resource: the authoritative JSON object holding the exchange state.
+Artifact: externally stored data referenced by requestResource or responseResource; inline requestLine and responseLine are also exchange payloads.
+Correlation: a unique identifier for one admitted exchange.
+Logical owner: lockedBy; the participant responsible for advancing the exchange at the current stage. It is NOT a physical lock, lease status or evidence of liveness.
+Write lease: transport-level exclusive-write protection, held only during a short conditional update.
+
+Participant identities MUST be distinct, stable for an exchange and nonempty; the reserved identity "none" means no logical owner. Concurrent participant instances MUST NOT impersonate another instance or resume its execution without explicit recovery coordination. Deployment configuration identifies the peer before acceptance; lockedBy identifies the responder after acceptance. requestor alone does not specify direction without that configured peer.
+
+3. COORDINATION OBJECT
+The schema in section 12 defines structural validation. Semantic and transition validation in this text is also mandatory; schema validation alone is insufficient.
+
+Always required:
+protocolVersion — supported wire contract, exactly "1.1" for this profile.
+state — IDLE, REQUEST, RUNNING, READY or ABORT.
+correlation — string; empty permitted only for a pristine IDLE; fresh and unique for each new exchange, unchanged until that exchange completes.
+requestor — initiator identity; empty or "none" permitted for a pristine IDLE; retain the completed initiator in historical IDLE.
+lockedBy — "none" in IDLE, requestor in REQUEST, responder in RUNNING and READY, abortBy throughout ABORT.
+revision — nonnegative safe integer, incremented by exactly one for every committed change to this existing coordination object, including diagnostic changes.
+updatedAt — UTC ISO 8601 timestamp ending in Z, generated for each committed change. It is diagnostic; timestamps MUST NOT authorize takeover or duplicate execution.
+
+Well-known optional string members:
+requestLine, requestResource, responseLine, responseResource, notes, error.
+Absent and empty optional strings both mean no value. They MUST NOT be required merely for a structurally valid object. Application roles decide what payload is sufficient for their own operations. Unknown members MUST be preserved unless an explicitly agreed extension owns and clears them; their presence does not authorize behavior.
+
+requestLine: inline request text interpreted by the application role.
+requestResource: artifact reference interpreted through the configured resource resolver.
+responseLine: inline result text, which may contain multiple lines.
+responseResource: response artifact reference. A requestor MAY supply a desired response destination; READY identifies the actual committed result artifact, if any. A desired destination in REQUEST is not proof that a result exists.
+notes: optional diagnostic text.
+error: optional reason explaining a validation or execution failure; its presence does not create a new state or itself prove failure of the transport.
+
+Conditional abort members:
+In ABORT, status, abortBy, abortPeer and abortReason MUST be present. status is PENDING or ABORTED. abortBy and abortPeer are the two distinct participants in this exchange; abortReason is nonempty text. lockedBy remains abortBy even after status becomes ABORTED. In historical IDLE, these members MAY remain as a completed-abort record. The next REQUEST MUST clear old abort members and status.
+
+Resource references are opaque to the core state machine. A binding defines resolution and access rules. Artifact availability, identity and integrity requirements MUST be agreed by the role/binding. A resource reference alone does not prove that its bytes correspond to the current exchange.
+
+3A. APPLICATION PROPERTIES (OPTIONAL EXTENSION)
+In addition to AEP mandatory and well-known optional properties, the coordination object MAY contain application-defined properties. New application properties MUST use the app_ prefix.
+
+Their meaning, ownership, validation and lifecycle MUST be defined by the application role or an explicitly agreed extension. Values are JSON values whose allowed types are defined by that role or extension; they are not restricted to the well-known optional string members. AEP preserves these properties without interpreting them. They MUST NOT override protocol fields, transition guards or actor authority.
+
+All additions, changes and removals MUST follow the normal guarded-update rules, including exclusive write protection, a fresh authoritative read, conditional commit, revision increment and updatedAt. An application-only update does not introduce an AEP transition or transfer logical ownership; the role or extension MUST define which actor may perform it within the existing authority rules.
+
+Participants MUST preserve unknown or foreign properties. A participant MAY modify or remove only application properties it owns or has explicitly received authority to manage. Temporary properties SHOULD be removed when their application task completes; properties needed for recovery MUST be retained until recovery or explicit disposal. Normal exchange-field cleanup, including publication of a new REQUEST, MUST NOT implicitly remove retained application properties.
+
+Application properties MAY carry script checkpoints or other recovery context. Their presence alone does not authorize takeover, replay or continuation; normal AEP reconciliation and explicit recovery authorization remain required. A checkpoint alone does not prove that an external action completed, failed or never started. The application role defines its association with the relevant task, artifact version and exchange, and how uncertain external effects are reconciled.
+
+This extension is optional: objects without app_ properties remain valid. No application checkpoint schema, new mandatory member, state, status or transition is introduced by this section.
+
+4. TRANSITION INVARIANTS
+Every modification MUST use exclusive writing plus an atomic conditional-write guard. After obtaining write protection, reread authoritative content and its concurrency token; validate schema, semantics, expected state, correlation and actor authority before changing anything. Preserve correlation and requestor within the exchange. Increment revision and replace updatedAt for every committed update. Release protection before execution, artifact transfer, polling delay, user interaction or reasoning.
+
+Read access MAY continue while a writer holds protection. A reader MUST regard a snapshot as observation, not permission to mutate without a fresh guarded read. Intermediate states may be missed. Local UI state MUST NOT override shared state.
+
+Only one participant may claim a pending request. Accepting a request and performing external effects are separate operations: a conditional claim prevents competing acceptance but does not provide exactly-once effects after a crash.
+
+5. NORMAL STATE TRANSITIONS
+IDLE -> REQUEST; actor: new requestor.
+Guard: slot is IDLE; configured peer and role are available; admission is allowed.
+Commit request artifacts first. Assign fresh correlation, requestor=self, lockedBy=self and the new request payload. Clear unused old request members, prior result members, error and abort history. A requested response destination may be supplied for this new exchange. Publish REQUEST and release write protection.
+
+REQUEST -> RUNNING; actor: intended responder.
+Guard: same pending correlation/requestor; self is the configured intended peer; lockedBy=requestor; local execution can be accepted.
+Set RUNNING and lockedBy=self. Preserve request payload. Release write protection before processing. If payload validation fails at application level, the responder may claim it and return a failure result through READY without executing the requested action.
+
+RUNNING -> READY; actor: accepting responder.
+Guard: same correlation/requestor and lockedBy=self; execution/result preparation finished and cancellation has not superseded it.
+Commit required response artifacts before publishing READY. Set actual responseLine/responseResource and error if applicable; preserve responder ownership. READY means a result is available, not necessarily application success. Retry publication using the prepared result; MUST NOT repeat external execution because publication failed.
+
+READY -> IDLE; actor: original requestor.
+Capture the result and required artifact bytes or durable references before ACK. Then obtain write protection, reread and verify the same correlation, responder ownership and result being acknowledged. Set IDLE, lockedBy="none" and retain the completed exchange fields as history. Release protection and confirm the committed result before declaring ACK complete. ACK means receipt, not business success.
+
+No normal transition from REQUEST or RUNNING directly to IDLE is permitted. Admission/session expiry does not reset active work. Repeated observations MUST NOT repeat execution or acknowledgement effects.
+
+6. COORDINATED ABORT
+REQUEST, RUNNING or READY -> ABORT / PENDING; actor: either exchange participant.
+Under the normal guard, preserve payloads, requestor and correlation; set abortBy=self, abortPeer=other participant, abortReason, status=PENDING and lockedBy=self. Before acceptance, determine the other participant from configured routing. Unrelated participants MUST NOT abort the exchange.
+
+ABORT / PENDING -> ABORT / ABORTED; actor: abortPeer only.
+Quiesce or cancel local activity for this exchange before acknowledging. Under a fresh guarded update, set status=ABORTED and preserve all abort identities, correlation and logical ownership. MUST NOT claim ABORTED while local execution still runs. Abort does not undo completed external effects; report partial or uncertain execution in error/notes.
+
+ABORT / ABORTED -> IDLE; actor: abortBy only.
+Verify peer acceptance, set IDLE and lockedBy="none", retain abort history. A future REQUEST clears that history. Retained status=ABORTED in IDLE MUST NOT block admission of a new authorized exchange.
+
+A late READY publisher must fail its RUNNING guard if ABORT won the race. A normal ACK must fail its READY guard if ABORT won. If two abort attempts race, the first committed ABORT defines abortBy; the other participant follows the committed abortPeer responsibility instead of replacing it.
+
+A disconnected peer leaves ABORT/PENDING unresolved. No participant may fabricate peer acknowledgement or force IDLE merely because time passed. A crashed RUNNING operation with unknown effects requires reconciliation before truthful abort acceptance.
+
+7. VALIDATION AND ERROR DECORATION
+Before any execution or transition, validate required members, supported version, types, state-specific ownership and identities. Treat malformed input as blocked work, never as a command to repair itself automatically.
+
+For parseable invalid objects, a participant SHOULD attach a nonempty error reason when it can safely obtain write protection and conditionally update the same version. Preserve invalid/original values and unrelated members; do not invent missing state or identities. Increment a valid revision by one and update time when possible. If revision or other metadata required for a truthful guarded decoration is invalid/missing, do not synthesize it: report locally and require explicit repair. An error-decorated object may remain schema-invalid; decoration is diagnostic, not normalization.
+
+For unparseable JSON, unsupported contracts with unknown mutation rules, unavailable writing or unsafe repair, report the reason locally without overwriting the resource. Read-only observers MUST NOT decorate it. A later valid request clears previous exchange errors; an error field MUST NOT be silently removed by an unrelated observer.
+
+8. RELIABILITY, DEADLINES AND RECOVERY
+Finite deadlines for network operations, new-work admission, response waiting, ACK retries and abort waiting MUST be provided by deployment/session policy or the application role. This neutral core assigns no task-specific session duration. End of admission stops new work; already admitted work must be completed or explicitly reported unresolved within its configured bounds.
+
+STOP stops observation/admission according to host policy; it MUST NOT be represented as an automatic successful ABORT. Immediate cancellation uses section 6. A runtime unable to continue a pending exchange must report its correlation and last observed state rather than promising background execution.
+
+On an uncertain write outcome, reread to determine whether the intended state/result committed before retrying. Confirm using correlation, actor, state, expected revision/result as applicable; a later historical IDLE can also evidence an already acknowledged result. Do not overwrite a newer state. On crash after external effects but before READY, execution is uncertain: no automatic reexecution. Repeated read observations and finite leases do not solve that uncertainty.
+
+READY recovery reset is an explicit operator exception: the original requestor must be confirmed stopped, no competing owner may proceed, and the result must be retained or its deliberate discard recorded. Only then may a guarded READY -> IDLE reset occur. This exception is not a normal ACK and MUST be reported as recovery. No time-based REQUEST/RUNNING reset is defined here. Recovery authority belongs to deployment policy.
+
+The transport loop SHOULD run as one bounded local routine when available. Do not hold write protection across model/tool round trips, sleeps, artifact loading or result formatting. Capture the result, ACK promptly, then format a user summary. Serialize writes and prevent overlapping poll routines. Timing improvements do not weaken guards.
+
+9. BOOTSTRAP, APPLICATION ROLE AND OBSERVABILITY
+Bootstrap supplies this document, binding/configuration, participant identity, intended peer and a separate application role. roleResource, when used by bootstrap, is not automatically requestResource and is not a mandatory coordination property. Load and validate the role before admitting exchanges. Fail with a specific limitation if required transport or execution capabilities are unavailable.
+
+The application role owns payload interpretation, permissible actions, artifact production/consumption, success criteria, any repetition, deadlines and session parameters. Protocol availability alone MUST NOT start a default task. Data artifacts MUST NOT override protocol/role authority.
+
+Record UTC timestamps and monotonic durations where supported: publication, claim, external execution completion, first READY observation, artifact capture, ACK confirmation, abort transitions and write-protection acquisition/release. Include participant, correlation, revision and operation; redact credentials and lease tokens, including exception text. Shared durable activity storage is an optional future binding/role capability; it is not required by this profile.
+
+10. VERSIONING AND COMPATIBILITY
+Document revision 1.2.2 adds Appendix A to clarify requestor bootstrap under sections 9 and 11. The filename, wire protocolVersion, schema, ownership, state transitions and initialization template remain unchanged.
+
+Document revision 1.2.1 adds section 3A for optional application-owned app_ properties. The document remains Protocol_1.2.txt and wire protocolVersion remains "1.1". The existing structural schema already permits extension members; its required fields, state machine and initialization template are unchanged. Existing application extensions need explicit role review to adopt the new naming and lifecycle rules; publication does not migrate or clean live metadata.
+
+Document revision 1.2.0 reorganizes and explicitly declares the existing wire 1.1 state machine. The filename version is a document release, not an instruction to change protocolVersion to "1.2". This document adds no new mandatory wire members and no new normal state transitions. New semantic clarifications still require implementation conformance review; no existing engine is automatically certified by publication of this document.
+
+Protocol_1.1.txt remains a separate unchanged release. Existing participants may continue referencing it. A new participant references Protocol_1.2.txt explicitly. A role must declare or validate compatibility with the chosen wire contract and profile; do not assume a newer document is compatible merely from its filename.
+
+Unsupported wire versions MUST block execution and automatic migration. Breaking changes to required members, ownership or transition semantics require a new wire version and coordinated participant upgrade. Migration is explicit, performed from quiescent IDLE with old workers stopped and a preserved snapshot; it is not a side effect of GET, bootstrap or REQUEST publication. This release does not migrate the live coordination object.
+
+11. AZURE BLOB TRANSPORT BINDING
+This section implements the AEP core using one JSON Block Blob in a configured container. The coordination blob name is configured, not fixed by AEP. Artifact references are container-relative blob paths. Reject leading slash, absolute URL, traversal components and unexpected origins; validate decoded path components before URL construction. Encode paths correctly; append credentials after the complete pathname. Do not embed credentials in coordination content or artifact references.
+
+Use HTTPS and available approved/default HTTP proxy settings. A direct DNS diagnostic failure alone is not proof of HTTPS failure; test an actual authenticated GET. Do not bypass network restrictions. Reading capability does not imply PUT or lease capability. Never print SAS tokens or lease IDs.
+
+Each existing-blob update:
+1. Acquire a finite lease using PUT with comp=lease, x-ms-lease-action: acquire and x-ms-lease-duration: 60. Retain the returned lease ID privately.
+2. GET fresh content and ETag. Validate and recheck the transition guard while the lease is held.
+3. Modify permitted fields, revision + 1 and updatedAt.
+4. PUT JSON using x-ms-blob-type: BlockBlob, Content-Type: application/json; charset=utf-8, x-ms-lease-id and If-Match with the fresh ETag.
+5. Release in finally using PUT comp=lease, x-ms-lease-action: release and your lease ID. Verify success. Perform any confirmation GET after release.
+
+Use the supported Azure REST API version configured by the implementation. Never break or release another participant's lease. GET remains readable while leased. If lease validity is uncertain, do not force a write; release if possible, reacquire and reread. HTTP 409 lease conflict and 412 precondition failure require release/backoff/reread, not blind overwrite. If acquire response is lost, do not invent a lease ID; wait for finite expiry before safe retry. Report release failure and stop assuming exclusive access or successful release.
+
+Binding defaults, overridable by compatible bounded policy: HTTP timeout 15 seconds; lease duration 60 seconds; polling jitter 1.2–2.0 seconds after a completed GET, with no overlapping polls. No polling sleep while leased. An already prepared result may be published immediately; polling delay is for observing remote changes. Lease duration is not an application response timeout.
+
+A request artifact MUST be committed before REQUEST; a result artifact MUST be committed before READY. Roles using mutable artifact names MUST ensure correlation/version consistency and prevent overwrite until the requestor captures the required bytes before ACK. Correlation metadata and artifact ETag may be used; neither is invented by the core. Prefer immutable per-exchange paths where practical.
+
+Explicit initialization of a missing coordination blob is the sole creation exception to existing-blob lease updates: PUT the instantiated section 13 template with If-None-Match: * and BlockBlob headers. Never overwrite an existing object during initialization. Generate updatedAt at initialization; no lease ID is required for a blob that does not yet exist. A conflict means reread and validate, not reset. Container/artifact deployment is outside normal exchange transitions. No initialization button or deployment automation is delivered by this document.
+
+12. MACHINE-READABLE STRUCTURAL SCHEMA
+The following fenced JSON is normative structural metadata. Validators MUST also enforce sections 3–8, including identity equality, allowed actors, revision progression, nonempty historical correlation and transition guards. Enable date-time format assertion; validate an actual UTC date/time, not only the Z suffix. additionalProperties preserves extensions; it does not authorize them.
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AEP single-slot coordination object; wire version 1.1",
+  "type": "object",
+  "required": [
+    "protocolVersion",
+    "state",
+    "correlation",
+    "requestor",
+    "lockedBy",
+    "revision",
+    "updatedAt"
+  ],
+  "properties": {
+    "protocolVersion": {
+      "const": "1.1"
+    },
+    "state": {
+      "enum": [
+        "IDLE",
+        "REQUEST",
+        "RUNNING",
+        "READY",
+        "ABORT"
+      ]
+    },
+    "correlation": {
+      "type": "string"
+    },
+    "requestor": {
+      "type": "string"
+    },
+    "lockedBy": {
+      "type": "string",
+      "minLength": 1
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "updatedAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "requestLine": {
+      "type": "string"
+    },
+    "requestResource": {
+      "type": "string"
+    },
+    "responseLine": {
+      "type": "string"
+    },
+    "responseResource": {
+      "type": "string"
+    },
+    "notes": {
+      "type": "string"
+    },
+    "error": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string"
+    },
+    "abortBy": {
+      "type": "string"
+    },
+    "abortPeer": {
+      "type": "string"
+    },
+    "abortReason": {
+      "type": "string"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "IDLE"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "lockedBy": {
+            "const": "none"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "enum": [
+              "REQUEST",
+              "RUNNING",
+              "READY",
+              "ABORT"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "correlation": {
+            "minLength": 1,
+            "not": {
+              "const": "none"
+            }
+          },
+          "requestor": {
+            "minLength": 1,
+            "not": {
+              "const": "none"
+            }
+          },
+          "lockedBy": {
+            "minLength": 1,
+            "not": {
+              "const": "none"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "ABORT"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "status",
+          "abortBy",
+          "abortPeer",
+          "abortReason"
+        ],
+        "properties": {
+          "status": {
+            "enum": [
+              "PENDING",
+              "ABORTED"
+            ]
+          },
+          "abortBy": {
+            "minLength": 1,
+            "not": {
+              "const": "none"
+            }
+          },
+          "abortPeer": {
+            "minLength": 1,
+            "not": {
+              "const": "none"
+            }
+          },
+          "abortReason": {
+            "minLength": 1
+          }
+        }
+      }
+    }
+  ],
+  "additionalProperties": true
+}
+```
+
+13. INITIALIZATION TEMPLATE
+The following template is normative after substitution. Replace ${INITIALIZED_AT_UTC} with the actual UTC ISO 8601 timestamp before validation or creation. The placeholder itself is not a valid live timestamp. Optional payload members are omitted intentionally.
+
+```json
+{
+  "protocolVersion": "1.1",
+  "state": "IDLE",
+  "correlation": "",
+  "requestor": "",
+  "lockedBy": "none",
+  "revision": 0,
+  "updatedAt": "${INITIALIZED_AT_UTC}"
+}
+```
+
+14. RELEASE SCOPE
+Delivered: neutral AEP definition, single-slot distributed state machine, explicit field contract, optional application-property extension, schema, initialization template and isolated Azure Blob binding.
+Unchanged by publication: previous protocol document, application roles, host implementation, transport engine and live coordination state.
+Application examples and executable tasks belong in separate role artifacts. Future profiles and bindings must state their own compatibility and reliability guarantees explicitly.
+
+15. APPENDIX A — REQUESTOR BOOTSTRAP AND TRANSPORT PREFLIGHT
+
+15.1 Bootstrap gate
+Before admitting an exchange, the requestor MUST create its configured reusable HTTP client and perform an authenticated GET of the configured semaphore resource. It MUST target the complete resource path, including the configured container and blob name for the Azure binding. For Azure SAS, append the query after the complete blob path, use literal ampersands as parameter separators and preserve the existing percent encoding. Do not encode an already encoded signature a second time.
+
+15.2 Successful bootstrap
+The requestor MUST obtain HTTP 200, parse a valid JSON coordination object, verify the supported protocolVersion, and validate the structure, state and ownership semantics. The configured requestor identity, intended peer and compatible application role MUST be available. Bootstrap checks the resource and state snapshot. Admission still requires the guarded transition in section 5 and the update rules in sections 4 and 11.
+
+15.3 Bootstrap failure
+If the GET or validation fails, the requestor MUST stop before exchange admission unless it is retrying the GET under section 15.5. During failed bootstrap, it MUST NOT acquire a write lease, publish REQUEST, mutate or initialize the semaphore, perform an application request, claim REQUEST, acknowledge READY or infer an unverified semaphore state.
+
+Report the failed operation and, when a response was received, the HTTP status. When there is no HTTP response, report the transport error category, such as DNS, TLS, proxy or timeout. A sanitized provider error code MAY be included. Reports MUST exclude credentials, SAS values, lease identifiers and credential-bearing diagnostic text.
+
+15.4 Resource and header validation
+The transport adapter SHOULD validate the destination host, complete resource path, query separators and credential encoding locally before sending the GET. Handle HTTP header names case-insensitively. For a guarded Azure update, use the ETag from the fresh read under the lease and the lease identifier returned by a successful acquire. If a required transport value is missing, stop the affected step and apply the transport failure handling in section 11. Never send a conditional PUT with a missing or fabricated value.
+
+15.5 Retry policy
+A failed bootstrap MUST NOT trigger any coordination-state mutation. Bounded retries of the authenticated bootstrap GET MAY be performed under the configured deployment or role policy. Each attempt MUST satisfy the same bootstrap validation before exchange admission. If bootstrap remains unsuccessful, report the failure and stop before admission.
+
+This appendix does not authorize semaphore initialization or recovery. Those operations remain subject to the rules of the main protocol.

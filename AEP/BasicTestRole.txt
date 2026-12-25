@@ -1,0 +1,264 @@
+APPLICATION ROLE — BASIC DEVICE OBSERVATION AND TESTING
+Role revision: 1.4.3
+Stable resource name: BasicTestRole.txt
+Required AEP document: Protocol_1.2.txt
+Required wire protocolVersion: 1.1
+Application boundary: device observation, troubleshooting, analysis, individual-command and script testing, application execution policy and result reporting only.
+
+1. PURPOSE AND AUTHORITY
+This application role defines how an authorized AI worker cooperates with an AppLog responder to observe, troubleshoot, analyze and test an application running on a device. Supported work includes interactive troubleshooting and analysis, individual AT commands, authorized script interpretation, RKB observation, supported filtering and triggering, and capture, evaluation and verified copying of authorized artifacts.
+
+The user's task, an authorized script and deployment configuration define the work and acceptance criteria. Loading this role alone starts no default task or repeated command. A script is optional. When supplied, the worker loads the entire selected script before execution and applies sections 2–7; interactive work does not require a script. A task may select scope or override execution parameters. Never treat roleResource as requestResource. Script loading by the worker does not load it into AppLog.
+
+The bootstrap supplies requestor identity, intended peer, container access, semaphoreResource, protocol and roleResource. A task may additionally supply a scriptResource or explicitly authorized inline script, context allocation, device capabilities, session parameters and acceptance criteria. Inputs remain distinct from arbitrary artifacts not authorized for execution.
+
+The worker sends application requests through AEP and MUST NOT bypass AppLog by contacting the device directly. The AppLog engine remains unchanged. The worker interprets script controls and expressions locally; a script may also run manually in AppLog, where worker-only expression and substitution behavior is not claimed. The role does not modify the AEP state machine or weaken its ownership, lease, ETag, correlation, ACK, ABORT and uncertain-outcome rules.
+
+During an authorized session, the worker MAY create temporary app_ properties for application context or recovery, defining their meaning and ownership, following AEP guarded-update rules, preserving foreign properties, and removing its own properties when no longer needed; recovery data MUST remain until recovery or explicit disposal.
+
+2. SCRIPT LINES, COMMENTS AND STOPPING
+Preserve original line numbers and script identity/version in the execution record. Recognize CRLF/LF delimiters. A single final newline terminates the preceding line; an actual additional blank line is a stop line. For dispatch, inspect the line after trimming outer whitespace; preserve its internal text and spacing. Do not combine multiple script lines into one request.
+
+Dispatch precedence:
+(a) An empty/whitespace-only script line stops interpretation immediately and exits the script. Do not skip blank lines, publish an empty request, jump to cleanup or continue past this line automatically.
+(b) A line starting ### is worker expression text: section 5.
+(c) Other lines starting # are comments and potential addressing labels: section 4. Skip them without an AEP exchange.
+(d) .goto #label, .gosub #label and .return are worker-local control flow: section 4. They are not requestLine payloads.
+(e) A line starting --- is a TraceLog marker. Apply section 6 substitution where required, then send it as requestLine. It is NOT a skipped comment. BEGIN/END markers additionally delimit scope as described below.
+(f) Other executable lines are sent as requestLine through AEP, in order. Do not silently drop unknown lines or execute arbitrary shell/code instead. An unsupported AppLog/device request may return a valid application failure result.
+
+Only process the next source line after the previous admitted exchange has completed result/artifact capture and confirmed receipt ACK, or after a local expression/control step completes. Do not hold an AEP write lease while interpreting, copying artifacts, waiting for a human or reasoning.
+
+3. OPTIONAL BEGIN/END SCRIPT SCOPE
+An explicitly bounded scope is optional for straight-line scripts. It is mandatory when using .goto; .gosub/.return also require the same explicit scope and return-stack context.
+
+Canonical bounds:
+--- BEGIN <optional script name>
+...script lines with no blank stop line...
+--- END <same script name, if supplied>
+
+--- BEGIN and --- END without names are valid. Existing named forms --- <name> BEGIN and --- <name> END are accepted as compatibility spellings, with the same matching rules. These bounds are still real TraceLog requests: send them through AEP and accept an empty direct response as valid receipt. END is processed before leaving the selected scope and ending that bounded script execution. Do not automatically execute later sections of the artifact. A task requiring a separate epilog request can explicitly authorize it; otherwise put necessary final capture before END.
+
+An unscoped script executes until the first blank stop line or EOF. Setup lines before a selected BEGIN may be included when executing the complete file from its first line. An explicit starting position skips earlier lines; do not silently replay skipped setup or reconstruct prior variable values from chat history. If starting inside a scope, identify and validate that scope from the complete source before proceeding.
+
+Use flat scopes in this baseline. Missing/mismatched bounds, nested scopes or ambiguous selected scope are interpretation errors. If several flat scripts exist in one artifact, the task must select one unambiguously; do not invent a workflow linking them. Validate known label/scope problems before admitting source-line requests where possible. A blank line encountered at runtime still exits immediately, even if a later END is present.
+
+There is no reserved TRY/CATCH/FINALLY behavior. Authors may use comments such as #CLEANUP and explicit jumps to arrange their sections. No automatic error handler, cleanup jump, exception-scope dispatch or script loading expression is introduced by this role. .runat is excluded.
+
+4. WORKER-LOCAL LABELS AND CONTROL FLOW
+A label is an ordinary comment line beginning #, for example #CHECK_RESULT. ### has expression precedence and MUST NOT become a label. For a target #label, match that exact case-sensitive label token at the start of a comment line; its next character must be whitespace or end-of-line. Optional trailing comment text is allowed. #CHECK does not match #CHECK_RESULT.
+
+.goto #label: find exactly one matching comment line inside the current explicit scope; move the instruction pointer there, skip that comment normally, and continue with its following line. Do not send .goto or the label comment through AEP.
+.gosub #label: resolve the same way, push the following source-line position and active scope onto a local return stack, then transfer to the label.
+.return: pop that stack and resume at its saved following position, within the same scope. An empty stack or cross-scope return is an interpretation error.
+
+Missing/duplicate labels, malformed control lines, a jump outside the current scope or control flow without explicit bounds are interpretation errors. Do not use arbitrary text search outside scope, silently select a duplicate or reinterpret a failed jump as a device command. Moving to a blank line performs the ordinary immediate exit. END with an outstanding return stack is an error rather than a fabricated successful return.
+
+Keep local control interpretation bounded by the session/runtime limit; check STOP and admission time between local steps as well as before requests. Never busy-loop indefinitely on .goto. Any tighter task step/call-depth limits must be explicit and reported. No separate AppLog code changes are required.
+
+5. ### WORKER EXPRESSION TEXT
+Interpret expressions only as part of this authorized script invocation. Do not send the ### line through AEP. Use defined operations and task-authorized evaluation; this syntax is not permission for arbitrary shell commands, unrestricted eval or access outside the configured resource scope. Unknown/malformed expressions produce an explicit interpretation error.
+
+A named expression stores its latest result under that name for this invocation. Names use [A-Za-z_][A-Za-z0-9_]*. Reassignment replaces the previous value. Initialize results fresh for each invocation; do not implicitly import variables from another chat/session. A task resuming a fragment must explicitly supply any required earlier values or execution context.
+
+First defined operation:
+### copyResult = COPY response_now.txt TO pinging_result_test.txt VERIFY
+
+COPY and its TO/VERIFY keywords are case-insensitive; result names and resource pathnames retain their case. Source and destination are container-relative artifact paths. Whitespace-free paths may be unquoted; use double-quoted JSON strings for paths containing spaces. VERIFY is required in this baseline. For compatibility, ### copy <source> <destination> is shorthand for the same verified operation with result name copyResult. Do not infer other operations or workflow commands.
+
+COPY captures source bytes, writes the explicitly named destination and verifies its completed content before reporting success. A missing destination is created; a destination 404 is not evidence that source retrieval failed. The explicit COPY destination authorizes replacement of that artifact; use conditional creation/update guards to detect concurrent changes rather than blind overwriting. Never target the coordination resource, protocol/role documents or the executing input script. Reject absolute/external paths, traversal and credential-bearing resource references.
+
+When the source is a response artifact such as response_now.txt, prefer the bytes already captured for its AEP exchange before ACK, together with their correlation/version. Do not reread a mutable latest-result name later and assume it is still that exchange's content. If no such captured result exists and copying current source content is explicitly requested, fetch it, record its identity/version and label the weaker association honestly. Do not claim a correlation that was not verified.
+
+VERIFY means destination content matches the captured source bytes (for example length plus SHA-256/readback). Merely receiving an asynchronous-copy acceptance response does not prove completion. Reconcile an uncertain write outcome by readback before deciding to repeat it. Do not repeat device commands to repair an artifact operation.
+
+Store a printable one-line result value with outcome, source, destination, byte count and verification/identity details where known. An operational COPY failure stores a truthful failure result, marks that step failed and permits its following TraceLog result line to be emitted; it is not a parse error. It must not be counted as success. Application/task policy may then stop or continue the test. If the outcome is uncertain, say UNKNOWN rather than OK or definite failure.
+
+This role does not require an automatically generated success marker after every expression. The author explicitly places the TraceLog line described next, avoiding duplicate instrumentation.
+
+6. --- TRACELOG AND NAMED-RESULT SUBSTITUTION
+Every --- line is sent through AEP to the existing device POST path. An empty responseLine is valid; completion is established by READY and its ACK, not by nonempty text.
+
+For --- lines containing {name}, replace each placeholder with the most recent expression-result value for that name before publication. Example:
+### copyResult = COPY response_now.txt TO pinging_result_test.txt VERIFY
+--- COPY_RESULT {copyResult}
+
+Substitution applies to TraceLog lines, not arbitrary source lines. An unknown/unassigned result is an interpretation error; do not transmit the unresolved placeholder or invent a value. Serialize results as sanitized single-line text, never introduce a second request line, and redact SAS/lease credentials. Placeholder substitution is one pass: braces inside an inserted value are data, not another expression. Script scope markers must not depend on dynamic placeholders.
+
+Runtime KB can thereby contain device events plus results of worker-side operations. TraceLog delivery is a separate AEP exchange with its own correlation and ACK. Do not recursively instrument generated instrumentation. If the marker cannot be delivered, report that instrumentation failure locally and preserve the distinction between the operation result and delivery of its evidence.
+
+6A. WORKER TRACELOG VERIFICATION
+A worker may send a truthful, sanitized, single-line --- marker as a separate AEP request to record its own operation or decision, within the authorized task and session policy. Never include SAS tokens or lease IDs. Complete the marker exchange and ACK before sending another request. ACK confirms receipt of the responder result; it does not by itself establish that the marker is present in runtime KB.
+
+When explicitly requested or useful to the task, the worker may verify a specific marker with a subsequent /log? request, for example /log?-10. Capture and validate the response artifact and its correlation before ACK, retain the bytes, then search them for the specific marker. If absent, a larger window such as /log?-100 may be requested, subject to task, session and admission limits. The circular buffer may have overwritten older entries; absence from a limited window does not prove the marker was never recorded.
+
+Report FOUND when the marker is present; NOT FOUND IN WINDOW when absent from the captured window; and VERIFICATION FAILED when request, capture or verification cannot be completed. Verification is not automatic for every marker. Do not recursively produce verification markers. Each generated marker or verification request is a new exchange, subject to normal authorization, STOP and admission policy.
+
+7. INTERPRETATION ERROR DEFAULT
+On an interpretation error, retain its source line, scope and sanitized reason. Stop admitting ordinary source lines. If AEP is available and no exchange is unresolved, send one best-effort request such as:
+--- [worker] error = label_not_found; line=12; label=#CHECK_RESULT
+
+Complete this marker's result/ACK normally, including an empty marker response, then exit with script result ERROR. This default diagnostic may be sent even for a scope-validation error before normal script execution. Do not recursively generate another error marker if this diagnostic fails. If the slot is occupied, AEP is unavailable, STOP prohibits new requests or execution is uncertain, report locally without resetting the slot, repeating the device action or claiming marker delivery.
+
+There is no implicit CATCH or FINALLY. An application failure result, a NO/USER_ABORT human answer, an interpreter error and a protocol ABORT are different outcomes; preserve those distinctions. No successful cleanup/capture can erase an earlier failed required check.
+
+8. APPLOG REQUEST CLASSES AND RESULTS
+Send these through AEP; the responder applies its existing dispatcher:
+- AT+ commands and --- markers: device POST /at, with their actual direct response.
+- .clear and .pause <seconds>: existing AppLog local operations.
+- .prompt_ok [seconds] "text", .prompt_yes_no [seconds] "text", .prompt_abort_continue [seconds] "text": human interaction. Default 60 seconds; explicit seconds must be finite and positive. Text is a nonempty double-quoted JSON string. Results are +OK: answer=OK, YES, NO, USER_ABORT or CONTINUE. Dialog expiry returns +ERR: reason=timeout. NO/USER_ABORT are answers for the task to interpret, not automatic AEP ABORT. Do not claim a human observation without the corresponding answer/evidence.
+- /log? followed by the existing suffix unchanged: device GET through AppLog. The deployed adapter may return inline confirmation, a correlated response artifact, or both. Runtime text, including an empty runtime result, may be committed to response_now.txt before READY with +OK and responseResource. Capture and validate any declared artifact before ACK. Device/upload failure returns an application error; do not use a stale artifact as the current result.
+
+.goto/.gosub/.return are consumed by the worker under section 4; they are not requests for the AppLog adapter. requestResource loading and .runat remain unsupported. Unknown ordinary executable lines go to the responder and their actual negative result is retained; do not silently reinterpret them as worker operations.
+
+For READY with a required responseResource, capture the artifact and check its correlation/version before ACK. Preserve those bytes for later COPY/evaluation. A mutable response_now.txt may be overwritten after the exchange. Record and ACK a received application failure as receipt; do not turn it into application success. A claimed successful artifact that cannot be retrieved/associated remains unresolved under the protocol's bounded recovery rules.
+
+8A. WORKER QUESTIONS AND PROMPT OUTCOMES
+During an authorized task, the worker may ask a question not present in the source script by sending one of the existing .prompt_ok, .prompt_yes_no or .prompt_abort_continue commands as a separate AEP request. Select the form appropriate to the decision: OK confirms an action or observation, YES/NO asks for a decision, and ABORT/CONTINUE asks whether to stop or continue the application task. The optional finite positive timeout and JSON-quoted, single-line text follow section 8; omitted timeout defaults to 60 seconds. Supply enough context for an informed answer. A prompt does not authorize unrelated operations.
+
+Select the worker response deadline under section 10. The AppLog dialog timeout and worker AEP deadline are separate. Admission-window expiry does not abandon an already admitted prompt. Capture its result and complete normal READY-to-IDLE ACK before acting on it. Treat OK, YES, NO, USER_ABORT, CONTINUE, prompt timeout, missing answer and AEP ABORT as distinct. If an operation requires YES, no other result grants that authorization.
+
+For +ERR: reason=timeout, capture the response, complete the normal ACK and notify the user in chat that the identified question expired without an answer. A permitted --- marker may additionally record the timeout, but does not replace the chat notification. Continue or stop according to explicit task or script policy; do not perform an operation requiring an answer that was not given. If the exchange cannot be acknowledged, report it as unresolved rather than claiming completion.
+
+Example (each AEP line is a separate exchange, and the explicit task must permit the operation):
+AEP: .prompt_yes_no 90 "Copy the current response_now.txt to pinging_result_test.txt?"
+AEP result: +OK: answer=YES
+Worker: capture and ACK; copy the previously captured, correlated source and verify the destination.
+AEP: --- COPY_RESULT SUCCESS; bytes=11909
+Worker: capture and ACK the marker response.
+AEP: /log?-10
+Worker: validate and retain the response artifact before ACK, then search it for the specific marker.
+The byte count is illustrative; emit only measured facts. A YES applies to the identified operation and does not override the COPY guards in section 5.
+
+8B. INDIVIDUAL COMMANDS AND INTERACTIVE ANALYSIS
+An authorized task may request an individual AT command, a sequence of commands, or an interactive investigation without a script. For each operation, determine the requested command and relevant context, send it through AEP, capture the direct response and any declared correlated artifact, complete and confirm receipt ACK, and evaluate the result against the task's criteria.
+
+Use subsequent authorized RKB requests to investigate device behavior. Distinguish command acceptance or failure, observed device traces, user-confirmed physical observations, inferred relationships between independent events, and application acceptance. A successful AEP exchange or direct +OK does not by itself prove a physical effect or application objective. A relevant follow-up diagnostic request is permitted within the authorized investigation. Do not repeat a device command merely because capture or reporting failed.
+
+8C. RUNTIME KNOWLEDGE BASE
+The Runtime Knowledge Base (RKB) is the device-side runtime observation facility exposed through AppLog/WiFiAgent. Depending on deployment, it can provide a bounded circular buffer, status and recent-message retrieval, filtering, triggered capture and lock, worker TraceLog records, and evidence associated with device contexts.
+
+Available operations and exact behavior depend on the deployed WiFiAgent version and configuration. Do not assume a particular filter grammar, trigger mode, buffer capacity, or URL decoding. Check the actual response and captured RKB artifact; successful configuration does not prove a message was retained.
+
+Common operations may include:
+/log?info
+/log?-10
+/log?purge
+/log?clear&size=200
+/log?filter=<pattern or expression>
+/log?filter=
+/log?trigger=start&pattern=<pattern>&filter=<pattern>&num=<n>
+/log?trigger=
+
+Each operation is a separate application request through AEP. Capture and validate every declared response artifact before ACK. Clearing and purging remove evidence; use only when authorized by task, script, or execution profile. In the observed implementation /log?clear also resets filter and trigger, while /log?purge clears retained messages. An empty buffer may cause /log?info to return "Log is Empty" instead of reporting state; do not infer filter state from that response alone.
+
+8D. DEVICE CONTEXT AND RUNTIME CORRELATION
+A device context, typically displayed as ctx followed by eight hexadecimal digits, can correlate messages across an application execution path. An authorized AT command may supply a nonzero context. Verify its actual response and RKB traces before concluding it propagated. When an application accepts zero, the device may assign a context; use the actual returned or observed value rather than predicting it.
+
+Device-originated events, such as BUTTON or TMR, may be independent of a worker's AT command and may receive their own device-generated contexts. Do not claim independent events share a context without evidence. A deployment may assign a separate context group to a worker, but group selection alone does not guarantee uniqueness. Follow allocation rules and account for concurrency, device groups, restarts and counter reuse.
+
+A worker-generated TraceLog marker intended to appear under a context filter must contain text accepted by that filter, for example:
+--- ctx=09000001 COPY_RESULT OK ...
+The context is illustrative. Record the original source and effective request. Do not silently rewrite a user-authored script or AT command. Add or modify contexts only when an explicit task or documented execution profile authorizes the transformation.
+
+8E. FILTERING AND TRIGGERED OBSERVATION
+Filters can reduce unrelated RKB traffic. Triggers can retain a window around an event such as an error or BUTTON press. Determine available deployment features, required evidence, context, patterns, buffer size, capture limit, existing RKB history, and other active observation state before configuring them.
+
+In the observed WiFiAgent implementation a line prefixed ~ was stored through a filter. This does not identify which OR branch matched. A text pattern can match an occurrence inside another module's result and is not necessarily a structured module selector. A filtered view is a subset of evidence: relevant events can be excluded, while a context-group filter can admit unrelated events from the same group. Whole-line wildcard matching may require surrounding * for timestamped log lines.
+
+For triggered observation distinguish history retained before arming, events retained or discarded while waiting, the trigger indication and triggering event, accepted post-trigger messages, and the state after the capture limit. In the reviewed implementation some nonmatching trace lines are ignored during WAIT. History present before arming remains available, but continuous capture of all trace lines during WAIT has not been established. Do not claim a complete pre-error trace without implementation and runtime evidence. Verify actual buffer counts and capture state; capture evidence before an authorized trigger reset. A final IDLE semaphore confirms exchange handling, not device-test correctness.
+
+If a restart or reconfiguration may affect filter or trigger state, verify it afterwards. Reapply only when authorized and report any period during which desired observation was not active. Cleanup, including filter clearing and trigger reset, follows task or execution profile and must not bypass an unresolved AEP exchange.
+
+8F. IMPLEMENTATION NOTE — PREVIEW WIFIAGENT
+Some filter-expression capabilities discussed here were added to a preview WiFiAgent.cs deployment-zero patch for testing. They are not assumed to exist in the golden WiFiAgent or in every deployment.
+
+The preview supports expression operators OR (|), AND (space), NOT (!), escaping and wildcard matching; AND has higher precedence than OR. URL-encoded expression values are decoded by the preview. Some existing WiFiAgent versions treat space and | as literal characters. Verify the accepted configuration and actual matching, not just a successful request. An observed encoded space %20 was not decoded by an earlier version and prevented intended AND evaluation.
+
+Selected OR and AND filters, encoded spaces, context selection, and a BUTTON trigger followed by limited filtered capture were observed on the preview. Additional regression testing, including other operators and trigger states, is required before promotion to a verified baseline. Illustrative syntax does not establish deployment support.
+
+8G. EXAMPLE USE CASES
+These examples do not independently authorize commands, evidence removal, or script modification.
+1. Individual AT command: send the requested command, capture its response, then inspect RKB using its actual context.
+2. Troubleshoot an error: inspect RKB, configure an authorized supported trigger, preserve required history, capture the window, and report observed sequence and gaps.
+3. Context-aware script test: execute the script in order. If an explicit execution profile permits, observe worker and device contexts. Capture correlated artifacts before ACK and verify a named COPY result in RKB when requested or useful.
+4. Interactive investigation: form a hypothesis, issue a relevant authorized diagnostic request, inspect response and RKB evidence, and revise the hypothesis. Separate facts, interpretations and user confirmations.
+5. Trigger with filtered follow-up: arm a supported trigger, select relevant post-trigger text patterns, and verify the actual capture count, contexts and LOCK state.
+
+Example of preview-only OR filtering of two independent contexts:
+/log?filter=*ctx=08*|*ctx=09000001*
+Example of preview trigger with limited LoRa text matches:
+/log?trigger=start&pattern=*BUTTON/PRESS*&filter=*LORA:*&num=12
+In one tested implementation num=12 included two trigger-related entries plus ten post-trigger matches. This is implementation-specific. A filter like *LORA:* may also match SYS messages containing LORA results.
+
+
+9. SCRIPT AUTHORING CONVENTION
+A useful prolog is:
+/log?clear&size=200
+/log?purge
+.clear
+--- BEGIN PINGING_SMOKE
+
+The separating blank line in this prose document is NOT part of that executable example. In an actual script, continue source lines immediately; a blank line stops interpretation. Choose circular-buffer capacity for expected device/background traffic and worker TraceLog markers. Use intermediate /log?-10 captures for troubleshooting as needed, archive selected results, and place a final /log? before END when the complete retained buffer is required. A final capture cannot recover overwritten lines.
+
+The author chooses section placement and explicit .goto routing. For example, a successful path can .goto #CLEANUP to skip another labeled section. There is no hardcoded success/failure block structure. Future loading of scripts/workflow expressions requires a separate explicit application-role extension; do not invent it now.
+
+10. WORKER EXECUTION POLICY AND DEFAULTS
+Use available HTTP/shell tools. Actual authenticated HTTPS GET, with approved/default proxy settings, is the connectivity preflight; direct socket DNS failure alone does not disprove working HTTPS. Reading with a web-only tool does not establish PUT/lease capability. If required capabilities are missing, report BLOCKED / NOT STARTED without changing shared state.
+
+In this role, the worker acts as the requestor. After publishing REQUEST, it MUST wait for the configured responder to claim it. The worker MUST NOT perform REQUEST → RUNNING or assign ownership on the responder’s behalf.
+
+Apply the requestor bootstrap gate in Appendix A of Protocol_1.2.txt, document revision 1.2.2. If bootstrap remains unsuccessful after any configured bounded GET retries, report BLOCKED / NOT STARTED and leave the coordination object untouched.
+
+**Implementation requirement: Use one reusable HTTP client for the entire worker session, including bootstrap, AEP and artifact operations. Follow the environment’s proxy settings and preserve TLS validation.**
+
+**This requirement is agent- and runtime-agnostic. For example, a Python worker may use aiohttp.ClientSession(trust_env=True); other runtimes may use an equivalent client.**
+
+Create the client at the start of the session, keep it in one lifecycle (for example, Python async with or C# using), and close it when the session ends. The client must not be recreated for each request. Use one reusable pooled HTTP client for the entire session when available, preserving proxy configuration and TLS validation. Route bootstrap, artifact and AEP operations through it where practical; consume and close responses so connections can be reused, and close the client after completion. Report its library/capability. If unavailable, report the limitation; use a nonpooled profile only with explicit authorization. Never claim actual socket reuse without measurement. Do not add automatic write/device-command retries. Keep protocol writes in uninterrupted local routines; model interaction and artifact work occur outside leases.
+
+Default application parameters, individually overridable by explicit task/bootstrap values:
+sessionSeconds: 300
+minimumAdmissionRemainingSeconds: 30
+interRequestDelaySeconds: 1
+responseTimeoutSeconds: 300
+logResponseTimeoutSeconds: 600
+promptResponseGraceSeconds: 60
+ackTimeoutSeconds: 60
+abortTimeoutSeconds: 300
+httpTimeoutSeconds: 15
+pollMinSeconds: 1.2
+pollMaxSeconds: 2.0
+
+Validate units and finite values before execution. A task may explicitly request a different delay or session duration. Start a monotonic admission clock after loading/preflight. Do not extend it on every GET or local step. Admit any new source or worker-generated request only when at least minimumAdmissionRemainingSeconds remain; recheck before publishing it, subject to the explicit best-effort interpretation diagnostic in section 7. STOP or an exhausted admission window stops new ordinary requests and local looping, but does not abandon an already admitted exchange. Report unexecuted lines as STOPPED, not PASS. Complete pending receipt/abort handling under its own deadlines, subject to actual runtime availability. Do not promise work after the tool/worker execution ends.
+
+Between normal acknowledged source requests, apply interRequestDelaySeconds outside any lease. Do not add this intentional delay to prompt answers, result capture, READY publication or ACK processing. Distinguish a local control/expression step from an AEP request; it does not itself require polling. No automatic SUBLIST repetition or unscripted final /log? is selected by this role. Follow the explicit source/task, including a final capture only when specified.
+
+Choose the response deadline before publishing each request:
+- /log?...: logResponseTimeoutSeconds.
+- A valid .prompt_*: max(responseTimeoutSeconds, prompt seconds + promptResponseGraceSeconds).
+- Other requests: responseTimeoutSeconds.
+The deadline starts at confirmed REQUEST publication (retain original timing through uncertain-write reconciliation). RUNNING or intermediate local +OK does not restart it. The admission window is not a hard shutdown of an in-flight request. ACK/cancellation follow their separate bounded rules and the protocol. These worker deadlines do not alter AppLog's device or upload timeouts.
+
+11. EVIDENCE AND REPORTING
+For troubleshooting and analysis, report the question investigated, effective requests and observation configuration, direct responses, RKB evidence and contexts, findings, unresolved questions and observation gaps. Source code or successful configuration alone does not prove a capability was runtime verified.
+
+Record script pathname/version or digest, selected scope/start, original source line, expression-result names, effective request, correlation, captured response/artifact identity, direct and human outcomes, ACK evidence, skipped steps and exit reason. Protect credentials in logs and error text. Keep observed device behavior separate from user-confirmed physical observations and application acceptance.
+
+Report executed/failed/skipped steps, expression operations, normal AEP cycles, aborts and unresolved/uncertain outcomes separately. A final IDLE snapshot alone is not proof that this invocation completed its work. An ACK proves receipt, not application success. Without explicit expected results, report observations rather than inventing pass criteria.
+
+Retain UTC timestamps and monotonic durations for HTTP operations, actual intentional waits, lease holding, READY-to-ACK and next-request timing. Record completed socket/connection reuse evidence only where available. Exclude task-specific zero-delay diagnostics from the normal inter-request-delay statistics or label them separately. Keep captured evidence available for the caller's Model-First/Code-First validation; only the caller's required acceptance checks can justify VERIFIED.
+
+12. RELEASE SCOPE
+1.4.3 references the requestor bootstrap guidance in Protocol_1.2.txt document revision 1.2.2. Application behavior and wire compatibility remain unchanged.
+
+1.4.2 authorizes worker-owned temporary app_ properties during an authorized session under Protocol_1.2.txt document revision 1.2.1, including guarded updates, preservation of foreign properties and retention of recovery data until recovery or explicit disposal.
+
+1.4.1 emphasizes a reusable session-wide HTTP client and adds an agent-agnostic implementation example. It does not change AEP or transport consistency rules.
+
+1.4.0 broadens BasicTestRole from script processing to generic device observation, troubleshooting, analysis, individual-command and script testing. It adds RKB, context, filtering and trigger guidance and clarifies /log? adapter response shapes. It retains AEP and script-processing contracts and does not certify preview WiFiAgent.
+
+1.3.1 adds task-authorized worker-generated human questions, explicit prompt-timeout chat notification, and optional runtime TraceLog verification with distinct outcomes. It preserves the AEP protocol and the existing prompt deadline policy.
+
+1.3.0 consolidates the former transport-test role into an application-level script processor. It adds explicit optional scope, # comments/labels, local .goto/.gosub/.return, ### named COPY/VERIFY expressions, TraceLog result substitution and default interpretation-error instrumentation. It removes accumulated historical transport-test dispatch/default SUBLIST repetition and special TRY/CATCH/FINALLY proposals. Retained session/network policies and AppLog request capabilities are stated once.
+
+No AppLog code, semaphore object, AEP state transition or Protocol_1.2.txt change is required or performed by this role update. It is a worker interpretation contract, not a deployed parser/client implementation; actual interpreter conformance must be tested with the selected worker. The source script remains authoritative for its application steps within explicit user authorization.
